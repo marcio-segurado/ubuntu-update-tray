@@ -1,20 +1,21 @@
 use ksni::{menu::StandardItem, MenuItem, Tray, TrayService};
 use notify_rust::{Notification, Timeout};
-use std::process::{Child, Command};
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 #[derive(Default, Clone)]
 struct UpdateStatus {
-    apt: usize,
-    snap: usize,
-    flatpak: usize,
+    apt: Vec<String>,
+    snap: Vec<String>,
+    flatpak: Vec<String>,
 }
 
 impl UpdateStatus {
     fn total(&self) -> usize {
-        self.apt + self.snap + self.flatpak
+        self.apt.len() + self.snap.len() + self.flatpak.len()
     }
 
     fn summary_text(&self) -> String {
@@ -24,11 +25,44 @@ impl UpdateStatus {
             format!(
                 "{} atualizações (APT: {}, Snap: {}, Flatpak: {})",
                 self.total(),
-                self.apt,
-                self.snap,
-                self.flatpak
+                self.apt.len(),
+                self.snap.len(),
+                self.flatpak.len()
             )
         }
+    }
+
+    fn detailed_report(&self) -> String {
+        let mut report = String::new();
+
+        report.push_str(&format!("=== PACOTES APT ({}) ===\n", self.apt.len()));
+        if self.apt.is_empty() {
+            report.push_str("Nenhuma atualização pendente.\n");
+        } else {
+            for pkg in &self.apt {
+                report.push_str(&format!("• {}\n", pkg));
+            }
+        }
+
+        report.push_str(&format!("\n=== PACOTES SNAP ({}) ===\n", self.snap.len()));
+        if self.snap.is_empty() {
+            report.push_str("Nenhuma atualização pendente.\n");
+        } else {
+            for pkg in &self.snap {
+                report.push_str(&format!("• {}\n", pkg));
+            }
+        }
+
+        report.push_str(&format!("\n=== PACOTES FLATPAK ({}) ===\n", self.flatpak.len()));
+        if self.flatpak.is_empty() {
+            report.push_str("Nenhuma atualização pendente.\n");
+        } else {
+            for pkg in &self.flatpak {
+                report.push_str(&format!("• {}\n", pkg));
+            }
+        }
+
+        report
     }
 }
 
@@ -57,6 +91,7 @@ impl Tray for UpdateTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let status = self.status.lock().unwrap().clone();
+        let has_updates = status.total() > 0;
 
         vec![
             StandardItem {
@@ -67,8 +102,20 @@ impl Tray for UpdateTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
+                label: "Ver Detalhes das Atualizações".into(),
+                enabled: has_updates,
+                activate: Box::new(|tray: &mut Self| {
+                    show_details_modal(
+                        Arc::clone(&tray.status),
+                        Arc::clone(&tray.handle_ref),
+                    );
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Atualizar Agora (Terminal)".into(),
-                enabled: status.total() > 0,
+                enabled: has_updates,
                 activate: Box::new(|tray: &mut Self| {
                     launch_terminal_and_refresh(
                         Arc::clone(&tray.status),
@@ -98,7 +145,7 @@ impl Tray for UpdateTray {
     }
 }
 
-fn check_apt() -> usize {
+fn check_apt() -> Vec<String> {
     Command::new("apt")
         .args(["list", "--upgradable"])
         .output()
@@ -107,12 +154,21 @@ fn check_apt() -> usize {
                 .lines()
                 .skip(1)
                 .filter(|l| !l.trim().is_empty())
-                .count()
+                .map(|l| {
+                    let parts: Vec<String> = l.split_whitespace().map(String::from).collect();
+                    if parts.len() >= 2 {
+                        let name = parts[0].split('/').next().unwrap_or(&parts[0]);
+                        format!("{} ({})", name, parts[1])
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect()
         })
-        .unwrap_or(0)
+        .unwrap_or_default()
 }
 
-fn check_snap() -> usize {
+fn check_snap() -> Vec<String> {
     Command::new("snap")
         .args(["refresh", "--list"])
         .output()
@@ -121,12 +177,20 @@ fn check_snap() -> usize {
                 .lines()
                 .skip(1)
                 .filter(|l| !l.trim().is_empty())
-                .count()
+                .map(|l| {
+                    let parts: Vec<String> = l.split_whitespace().map(String::from).collect();
+                    if parts.len() >= 2 {
+                        format!("{} ({})", parts[0], parts[1])
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect()
         })
-        .unwrap_or(0)
+        .unwrap_or_default()
 }
 
-fn check_flatpak() -> usize {
+fn check_flatpak() -> Vec<String> {
     Command::new("flatpak")
         .args(["remote-ls", "--updates"])
         .output()
@@ -134,9 +198,10 @@ fn check_flatpak() -> usize {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .filter(|l| !l.trim().is_empty())
-                .count()
+                .map(|l| l.trim().to_string())
+                .collect()
         })
-        .unwrap_or(0)
+        .unwrap_or_default()
 }
 
 fn check_all_updates() -> UpdateStatus {
@@ -147,14 +212,47 @@ fn check_all_updates() -> UpdateStatus {
     }
 }
 
+fn show_details_modal(
+    status: Arc<Mutex<UpdateStatus>>,
+    handle_ref: Arc<Mutex<Option<ksni::Handle<UpdateTray>>>>,
+) {
+    thread::spawn(move || {
+        let report = status.lock().unwrap().detailed_report();
+
+        let child = Command::new("zenity")
+            .args([
+                "--text-info",
+                "--title=Atualizações Disponíveis",
+                "--width=560",
+                "--height=420",
+                "--ok-label=Atualizar Agora",
+                "--cancel-label=Fechar",
+            ])
+            .stdin(Stdio::piped())
+            .spawn();
+
+        if let Ok(mut proc) = child {
+            if let Some(mut stdin) = proc.stdin.take() {
+                let _ = stdin.write_all(report.as_bytes());
+            }
+
+            if let Ok(exit_status) = proc.wait() {
+                if exit_status.success() {
+                    launch_terminal_and_refresh(status, handle_ref);
+                }
+            }
+        }
+    });
+}
+
 fn spawn_terminal() -> Option<Child> {
     let upgrade_cmd = "sudo apt update && sudo apt upgrade -y; sudo snap refresh; flatpak update -y; echo 'Concluído! Pressione Enter para fechar.'; read";
 
-    let terminals: [(&str, &[&str]); 4] = [
-        ("ptyxis", &["--", "bash", "-c", upgrade_cmd]),
-        ("x-terminal-emulator", &["-e", "bash", "-c", upgrade_cmd]),
-        ("gnome-terminal", &["--", "bash", "-c", upgrade_cmd]),
-        ("kgx", &["-e", "bash", "-c", upgrade_cmd]),
+    let terminals = [
+        ("ptyxis", vec!["--", "bash", "-c", upgrade_cmd]),
+        ("x-terminal-emulator", vec!["-e", "bash", "-c", upgrade_cmd]),
+        ("gnome-terminal", vec!["--", "bash", "-c", upgrade_cmd]),
+        ("kgx", vec!["-e", "bash", "-c", upgrade_cmd]),
     ];
 
     for (term, args) in terminals {
@@ -171,10 +269,8 @@ fn launch_terminal_and_refresh(
 ) {
     thread::spawn(move || {
         if let Some(mut child) = spawn_terminal() {
-            // Aguarda o usuário finalizar a atualização e fechar o terminal
             let _ = child.wait();
 
-            // Reavalia os pacotes imediatamente após fechar o terminal
             let updated = check_all_updates();
             *status.lock().unwrap() = updated;
 
@@ -191,22 +287,25 @@ fn send_interactive_notification(
     handle_ref: Arc<Mutex<Option<ksni::Handle<UpdateTray>>>>,
 ) {
     let body = format!(
-        "APT: {} | Snap: {} | Flatpak: {}\nClique no botão abaixo para abrir o terminal.",
-        status_snapshot.apt, status_snapshot.snap, status_snapshot.flatpak
+        "APT: {} | Snap: {} | Flatpak: {}\nEscolha uma ação abaixo.",
+        status_snapshot.apt.len(),
+        status_snapshot.snap.len(),
+        status_snapshot.flatpak.len()
     );
 
     if let Ok(handle) = Notification::new()
         .summary("Atualizações Disponíveis no Sistema")
         .body(&body)
         .icon("software-update-available")
+        .action("details", "Ver Detalhes")
         .action("upgrade", "Atualizar Agora")
         .timeout(Timeout::Milliseconds(15000))
         .show()
     {
-        handle.wait_for_action(|action| {
-            if action == "upgrade" {
-                launch_terminal_and_refresh(status, handle_ref);
-            }
+        handle.wait_for_action(|action| match action {
+            "details" => show_details_modal(status, handle_ref),
+            "upgrade" => launch_terminal_and_refresh(status, handle_ref),
+            _ => {}
         });
     }
 }
@@ -246,7 +345,6 @@ fn main() {
             last_notified_total = 0;
         }
 
-        // Checa automaticamente a cada 2 horas
         thread::sleep(Duration::from_secs(7200));
     }
 }
